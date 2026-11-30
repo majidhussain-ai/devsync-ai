@@ -46,23 +46,21 @@ async def run_daily_pipeline(hours: int = 24, top_n: int = 10) -> dict:
         results["scraping"] = {
             "youtube": len(scraping_results.get("youtube", [])),
             "openai": len(scraping_results.get("openai", [])),
-            "anthropic": len(scraping_results.get("anthropic", []))
+            "anthropic": len(scraping_results.get("anthropic", [])),
         }
-        logger.info(f"✓ Scraped {results['scraping']['youtube']} YouTube videos, "
-                    f"{results['scraping']['openai']} OpenAI articles, "
-                    f"{results['scraping']['anthropic']} Anthropic articles")
+        logger.info(
+            f"✓ Scraped {results['scraping']['youtube']} YouTube videos, "
+            f"{results['scraping']['openai']} OpenAI articles, "
+            f"{results['scraping']['anthropic']} Anthropic articles"
+        )
     except Exception as e:
         logger.error(f"✗ Scraping step failed: {type(e).__name__} - {e}")
         results["scraping_error"] = str(e)
 
-    # FIXED: Pipeline Execution Guard 
-    # Stops the pipeline immediately if scraping failed or returned 0 items, preventing old backlog processing
-    if "scraping_error" in results or not any(results.get("scraping", {}).values()):
-        logger.warning("Scraping failed or found no fresh articles; stopping pipeline.")
+    # Guard: Halt only if scraping itself crashed; allow pending DB items to proceed if 0 new items scraped
+    if "scraping_error" in results:
+        logger.warning("Scraping step encountered a critical error; stopping pipeline.")
         results["duration_seconds"] = (datetime.now() - start_time).total_seconds()
-        # Mark as successful if it just cleanly found no articles (avoids cron job failures)
-        if "scraping_error" not in results:
-            results["success"] = True 
         return results
 
     logger.info("\n[2/5] Processing Anthropic & OpenAI markdown...")
@@ -95,13 +93,21 @@ async def run_daily_pipeline(hours: int = 24, top_n: int = 10) -> dict:
 
     logger.info("\n[4/5] Creating digests for articles (Async Concurrency)...")
     try:
-        # This will be our natively async bottleneck solver
-        digest_result = await process_digests(limit=2) 
+        # FIXED: Pass `hours=hours` so Step 4 matches Step 1's lookback window
+        digest_result = await process_digests(hours=hours, limit=2) 
         results["digests"] = digest_result
         logger.info(f"✓ Created {digest_result['processed']} digests ({digest_result['failed']} failed)")
     except Exception as e:
         logger.error(f"✗ Digest processing failed: {type(e).__name__} - {e}")
         results["digests_error"] = str(e)
+
+    # Guard: Skip email step if no digests were generated
+    if "digests_error" in results or results.get("digests", {}).get("processed", 0) == 0:
+        logger.warning("No digests created; skipping email step.")
+        results["duration_seconds"] = (datetime.now() - start_time).total_seconds()
+        if "digests_error" not in results:
+            results["success"] = True
+        return results
 
     logger.info("\n[5/5] Generating and sending email digest...")
     try:
@@ -129,5 +135,5 @@ async def run_daily_pipeline(hours: int = 24, top_n: int = 10) -> dict:
 
 if __name__ == "__main__":
     # Modern Asyncio Entry Point
-    result = asyncio.run(run_daily_pipeline(hours=70, top_n=4))
+    result = asyncio.run(run_daily_pipeline(hours=170, top_n=4))
     raise SystemExit(0 if result.get("success") else 1)
